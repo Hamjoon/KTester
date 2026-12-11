@@ -83,8 +83,9 @@ def write_csv(file, data, header:list|None):
 
 def check_path(path):
     destination_dir = os.path.dirname(path)
-    if destination_dir and not os.path.exists(destination_dir):
-        os.makedirs(destination_dir)
+    if destination_dir:
+        # Two workers can ask for the same new directory at the same time.
+        os.makedirs(destination_dir, exist_ok=True)
     return
 
 
