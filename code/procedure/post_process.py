@@ -2,6 +2,7 @@ import os
 import re
 import copy
 import jpype
+import shutil
 import logging
 import concurrent.futures
 import threading
@@ -276,6 +277,35 @@ class CodeRepairer(JavaRunner):
         return
 
 
+def repair_groups(tasks:list):
+    """
+    Group the test classes that can be checked at the same time.
+    Test classes that share an id, a class name or a file name read and write the same source,
+    temporary copies and repair records, so they stay in one group in their original order.
+    Returns a list of groups, each a list of (position, task).
+    """
+    parent = list(range(len(tasks)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    first = {}
+    for i, ts_info in enumerate(tasks):
+        file_name = ts_info["test-path"].split("/")[-1]
+        for key in (("id", ts_info["id"]), ("class", ts_info["test-class"]),
+                    ("path", ts_info["test-path"]), ("file", file_name)):
+            j = first.setdefault(key, i)
+            a, b = root(i), root(j)
+            parent[max(a, b)] = min(a, b)
+    groups = {}
+    for i, ts_info in enumerate(tasks):
+        groups.setdefault(root(i), []).append((i, ts_info))
+    return list(groups.values())
+
+
 def verify_test_classes(file_structure, task_setting, dataset_info):
     '''
     Compile test class to check correctness
@@ -309,10 +339,12 @@ def verify_test_classes(file_structure, task_setting, dataset_info):
         # A repairer keeps the class it is editing in its parser, so each thread gets its own.
         local = threading.local()
 
-        def check(ts_info):
+        def check(ts_info, test_classes=None):
             tid = ts_info["id"]
             if not hasattr(local, "code_repair"):
                 local.code_repair = CodeRepairer(dependency_path, project_path, project_testclass, fix_tries, import_dict)
+            if test_classes is not None:
+                local.code_repair.set_test_classes(test_classes)
             context_path = f"{project_prompt}/{tid}/usage_context.json"
             case_prompt_path = f"{project_fix}/{tid}/repair_prompt"
             case_response_path = f"{project_fix}/{tid}/repair_response"
@@ -321,17 +353,44 @@ def verify_test_classes(file_structure, task_setting, dataset_info):
             except Exception:
                 logger.exception("Skipping test class %s in post process", ts_info["test-class"])
 
+        shared_classes = f"{project_path}/target/test-classes"
+        merge_lock = threading.Lock()
+
+        def check_apart(index, ts_info):
+            # javac writes one class file for each top-level class in a test file. Two test classes
+            # of one package can declare a helper class of the same name, so each test class is
+            # compiled to and run from a folder of its own while several are checked at once.
+            own_classes = f"target/repair-classes/{index}"
+            own_path = f"{project_path}/{own_classes}"
+            shutil.rmtree(own_path, ignore_errors=True)
+            os.makedirs(own_path)
+            try:
+                check(ts_info, own_classes)
+            finally:
+                # Leave the class files where checking one class at a time leaves them.
+                try:
+                    with merge_lock:
+                        shutil.copytree(own_path, shared_classes, dirs_exist_ok=True)
+                    shutil.rmtree(own_path)
+                except OSError:
+                    logger.exception("Could not move the class files of %s to %s", ts_info["test-class"], shared_classes)
+
+        def check_group(group):
+            for index, ts_info in group:
+                check_apart(index, ts_info)
+
         tasks = [ts_info for ts_info in project_info["focal-methods"]
                  if not case_select or ts_info["id"] in case_list]
         if repair_workers == 1:
             for ts_info in tasks:
                 check(ts_info)
         else:
-            # Each test class has its own source file, class files and repair records. The classes
-            # share the project's compiled output folder, as they do when checked one at a time.
-            logger.info(f"verify {len(tasks)} test classes in {project_name} with {repair_workers} workers")
+            groups = repair_groups(tasks)
+            logger.info(f"verify {len(tasks)} test classes in {project_name} with {repair_workers} workers, "
+                        f"{len(tasks) - len(groups)} kept behind a test class that uses the same files")
             with concurrent.futures.ThreadPoolExecutor(max_workers=repair_workers) as pool:
-                list(pool.map(check, tasks))
+                list(pool.map(check_group, groups))
+            shutil.rmtree(f"{project_path}/target/repair-classes", ignore_errors=True)
         return project_path
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=mworker) as executor:

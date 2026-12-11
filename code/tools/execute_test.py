@@ -14,7 +14,16 @@ class JavaRunner:
     def __init__(self, project_url:str, dep_fd=""):
         self.cd_cmd = ['cd', project_url, '&&']
         self.dependency_fd = dep_fd
-        test_dependencies = os.pathsep.join(["libs/*", "target/test-classes", "target/classes", f"{self.dependency_fd}/*"])
+        self.set_test_classes("target/test-classes")
+        self.logger = logging.getLogger(__name__)
+        return
+
+    def set_test_classes(self, test_classes:str):
+        """
+        Set the folder, relative to the project, that test classes are compiled to and run from.
+        """
+        self.test_classes = test_classes
+        test_dependencies = os.pathsep.join(["libs/*", test_classes, "target/classes", f"{self.dependency_fd}/*"])
         self.test_base_cmd = [
             'java',
             '-cp', test_dependencies,
@@ -23,11 +32,10 @@ class JavaRunner:
             '--disable-ansi-colors',
             '--fail-if-no-tests',
         ]
-        self.logger = logging.getLogger(__name__)
         return
     
     def compile_test(self, class_path):
-        compile_cmd = ["javac", "-cp", "@dependencies.txt","-d","target/test-classes", class_path]
+        compile_cmd = ["javac", "-cp", "@dependencies.txt","-d",self.test_classes, class_path]
         self.logger.info(" ".join(compile_cmd))
         result = subprocess.run(compile_cmd, capture_output=True, text=True, cwd=self.cd_cmd[1], encoding="utf-8")
         if result.returncode!= 0:
