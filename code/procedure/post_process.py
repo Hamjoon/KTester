@@ -322,9 +322,13 @@ def copy_test_resources(project_path:str, scratch:str):
     if not os.path.isdir(source):
         return None
     resources = f"{scratch}/resources"
-    # A link whose target is missing cannot be read by a test either, so it is left out.
-    shutil.copytree(source, f"{project_path}/{resources}", ignore=shutil.ignore_patterns("*.class"),
-                    ignore_dangling_symlinks=True)
+    def left_out(folder, names):
+        # Class files, and links whose target is missing: a test cannot read those either. A link is
+        # checked from the folder it is in, which is where a relative link is resolved.
+        return [name for name in names
+                if name.endswith(".class") or not os.path.exists(os.path.join(folder, name))]
+
+    shutil.copytree(source, f"{project_path}/{resources}", ignore=left_out)
     return resources
 
 
