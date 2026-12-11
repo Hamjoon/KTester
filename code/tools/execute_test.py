@@ -18,12 +18,14 @@ class JavaRunner:
         self.logger = logging.getLogger(__name__)
         return
 
-    def set_test_classes(self, test_classes:str):
+    def set_test_classes(self, test_classes:str, resources:str=None):
         """
         Set the folder, relative to the project, that test classes are compiled to and run from.
+        resources is an optional folder of files that the tests read from the classpath.
         """
         self.test_classes = test_classes
-        test_dependencies = os.pathsep.join(["libs/*", test_classes, "target/classes", f"{self.dependency_fd}/*"])
+        entries = ["libs/*", test_classes] + ([resources] if resources else []) + ["target/classes", f"{self.dependency_fd}/*"]
+        test_dependencies = os.pathsep.join(entries)
         self.test_base_cmd = [
             'java',
             '-cp', test_dependencies,

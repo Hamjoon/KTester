@@ -4,6 +4,7 @@ import copy
 import jpype
 import shutil
 import logging
+import tempfile
 import concurrent.futures
 import threading
 from enum import Enum
@@ -311,23 +312,37 @@ def repair_groups(tasks:list):
     return list(groups.values())
 
 
-def merge_test_classes(project_path:str, positions:int):
+def copy_test_resources(project_path:str, scratch:str):
+    """
+    Copy the files in target/test-classes that are not class files, such as fixtures that a prepared
+    project keeps there, to a folder in scratch that every test class can read while it runs apart.
+    Returns the folder relative to the project, or None when target/test-classes does not exist.
+    """
+    source = f"{project_path}/target/test-classes"
+    if not os.path.isdir(source):
+        return None
+    resources = f"{scratch}/resources"
+    shutil.copytree(source, f"{project_path}/{resources}", ignore=shutil.ignore_patterns("*.class"))
+    return resources
+
+
+def merge_test_classes(project_path:str, scratch:str, positions:int):
     """
     Copy the class files that each test class was compiled to on its own into target/test-classes,
-    in the original order of the test classes, then remove the separate folders. A class file that
-    two test classes both produce ends up as the later one's, whatever order the checks ended in.
+    in the original order of the test classes, then remove scratch. A class file that two test
+    classes both produce ends up as the later one's, whatever order the checks ended in.
+    When a copy fails the error is raised and scratch is kept, so no class file is lost.
     """
-    logger = logging.getLogger(__name__)
-    apart = f"{project_path}/target/repair-classes"
-    for index in range(positions):
-        own_path = f"{apart}/{index}"
-        if not os.path.isdir(own_path):
-            continue
-        try:
-            shutil.copytree(own_path, f"{project_path}/target/test-classes", dirs_exist_ok=True)
-        except OSError:
-            logger.exception("Could not copy the class files in %s to target/test-classes", own_path)
-    shutil.rmtree(apart, ignore_errors=True)
+    scratch_path = f"{project_path}/{scratch}"
+    try:
+        for index in range(positions):
+            own_path = f"{scratch_path}/{index}"
+            if os.path.isdir(own_path):
+                shutil.copytree(own_path, f"{project_path}/target/test-classes", dirs_exist_ok=True)
+    except OSError:
+        logging.getLogger(__name__).error("Could not copy class files to target/test-classes; they are kept in %s", scratch_path)
+        raise
+    shutil.rmtree(scratch_path)
 
 
 def verify_test_classes(file_structure, task_setting, dataset_info):
@@ -364,26 +379,24 @@ def verify_test_classes(file_structure, task_setting, dataset_info):
         local = threading.local()
 
         def check(index, ts_info):
-            tid = ts_info["id"]
-            if not hasattr(local, "code_repair"):
-                local.code_repair = CodeRepairer(dependency_path, project_path, project_testclass, fix_tries, import_dict)
-            # javac writes one class file for each top-level class in a test file, and the folder of
-            # test classes comes before target/classes when a test runs. In a shared folder, a test
-            # file that declares a class named like a project class, or like a helper class of
-            # another test, changes what the other test classes run against. So each test class is
-            # compiled to and run from a folder of its own.
-            own_classes = f"target/repair-classes/{index}"
-            own_path = f"{project_path}/{own_classes}"
-            shutil.rmtree(own_path, ignore_errors=True)
-            os.makedirs(own_path)
-            local.code_repair.set_test_classes(own_classes)
-            context_path = f"{project_prompt}/{tid}/usage_context.json"
-            case_prompt_path = f"{project_fix}/{tid}/repair_prompt"
-            case_response_path = f"{project_fix}/{tid}/repair_response"
             try:
+                tid = ts_info["id"]
+                if not hasattr(local, "code_repair"):
+                    local.code_repair = CodeRepairer(dependency_path, project_path, project_testclass, fix_tries, import_dict)
+                # javac writes one class file for each top-level class in a test file, and the folder
+                # of test classes comes before target/classes when a test runs. In a shared folder, a
+                # test file that declares a class named like a project class, or like a helper class
+                # of another test, changes what the other test classes run against. So each test
+                # class is compiled to and run from a folder of its own.
+                own_classes = f"{scratch}/{index}"
+                os.makedirs(f"{project_path}/{own_classes}")
+                local.code_repair.set_test_classes(own_classes, resources)
+                context_path = f"{project_prompt}/{tid}/usage_context.json"
+                case_prompt_path = f"{project_fix}/{tid}/repair_prompt"
+                case_response_path = f"{project_fix}/{tid}/repair_response"
                 local.code_repair.check_test_class(ts_info, case_prompt_path, case_response_path, context_path)
             except Exception:
-                logger.exception("Skipping test class %s in post process", ts_info["test-class"])
+                logger.exception("Skipping test class %s in post process", ts_info.get("test-class", ts_info.get("id")))
 
         def check_group(group):
             for index, ts_info in group:
@@ -391,6 +404,9 @@ def verify_test_classes(file_structure, task_setting, dataset_info):
 
         tasks = [ts_info for ts_info in project_info["focal-methods"]
                  if not case_select or ts_info["id"] in case_list]
+        # A folder that only this call uses, so that nothing else under target is touched.
+        scratch = "target/" + os.path.basename(tempfile.mkdtemp(prefix="repair-classes-", dir=f"{project_path}/target"))
+        resources = copy_test_resources(project_path, scratch)
         try:
             if repair_workers == 1:
                 for index, ts_info in enumerate(tasks):
@@ -403,7 +419,7 @@ def verify_test_classes(file_structure, task_setting, dataset_info):
                     list(pool.map(check_group, groups))
         finally:
             # Leave the class files in target/test-classes, where later steps expect them.
-            merge_test_classes(project_path, len(tasks))
+            merge_test_classes(project_path, scratch, len(tasks))
         return project_path
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=mworker) as executor:
