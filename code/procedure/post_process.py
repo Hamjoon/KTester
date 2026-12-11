@@ -4,6 +4,7 @@ import copy
 import jpype
 import logging
 import concurrent.futures
+import threading
 from enum import Enum
 
 from tools import io_utils
@@ -294,6 +295,9 @@ def verify_test_classes(file_structure, task_setting, dataset_info):
     case_select = True if len(case_list)>0 else False
     mworker = len(dataset_info)
     logger = logging.getLogger(__name__)
+    # Test classes of one project checked at the same time. The default of one keeps the original
+    # order: each class is compiled, run and repaired before the next one starts.
+    repair_workers = max(1, int(getattr(task_setting, "REPAIR_WORKERS", os.environ.get("KTESTER_REPAIR_WORKERS", 1))))
 
     def run_project(project_info, project_name):
         project_path = f"{root_path}/{dataset_dir}/{project_info['project-url']}"
@@ -302,18 +306,32 @@ def verify_test_classes(file_structure, task_setting, dataset_info):
         project_testclass = testclass_path.replace("<project>", project_name)
         code_info = io_utils.load_json(f"{code_info_path}/json/{project_name}.json")
         import_dict = code_info["import_dict"]
-        code_repair = CodeRepairer(dependency_path, project_path, project_testclass, fix_tries, import_dict)
+        # A repairer keeps the class it is editing in its parser, so each thread gets its own.
+        local = threading.local()
 
-        for ts_info in project_info["focal-methods"]:
+        def check(ts_info):
             tid = ts_info["id"]
-            if case_select and tid not in case_list: continue
+            if not hasattr(local, "code_repair"):
+                local.code_repair = CodeRepairer(dependency_path, project_path, project_testclass, fix_tries, import_dict)
             context_path = f"{project_prompt}/{tid}/usage_context.json"
             case_prompt_path = f"{project_fix}/{tid}/repair_prompt"
             case_response_path = f"{project_fix}/{tid}/repair_response"
             try:
-                code_repair.check_test_class(ts_info, case_prompt_path, case_response_path, context_path)
+                local.code_repair.check_test_class(ts_info, case_prompt_path, case_response_path, context_path)
             except Exception:
                 logger.exception("Skipping test class %s in post process", ts_info["test-class"])
+
+        tasks = [ts_info for ts_info in project_info["focal-methods"]
+                 if not case_select or ts_info["id"] in case_list]
+        if repair_workers == 1:
+            for ts_info in tasks:
+                check(ts_info)
+        else:
+            # Each test class has its own source file, class files and repair records. The classes
+            # share the project's compiled output folder, as they do when checked one at a time.
+            logger.info(f"verify {len(tasks)} test classes in {project_name} with {repair_workers} workers")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=repair_workers) as pool:
+                list(pool.map(check, tasks))
         return project_path
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=mworker) as executor:
