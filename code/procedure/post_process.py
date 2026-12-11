@@ -322,7 +322,9 @@ def copy_test_resources(project_path:str, scratch:str):
     if not os.path.isdir(source):
         return None
     resources = f"{scratch}/resources"
-    shutil.copytree(source, f"{project_path}/{resources}", ignore=shutil.ignore_patterns("*.class"))
+    # A link whose target is missing cannot be read by a test either, so it is left out.
+    shutil.copytree(source, f"{project_path}/{resources}", ignore=shutil.ignore_patterns("*.class"),
+                    ignore_dangling_symlinks=True)
     return resources
 
 
@@ -379,10 +381,11 @@ def verify_test_classes(file_structure, task_setting, dataset_info):
         local = threading.local()
 
         def check(index, ts_info):
+            # A repairer that cannot be set up is an error of the project, not of one test class.
+            if not hasattr(local, "code_repair"):
+                local.code_repair = CodeRepairer(dependency_path, project_path, project_testclass, fix_tries, import_dict)
             try:
                 tid = ts_info["id"]
-                if not hasattr(local, "code_repair"):
-                    local.code_repair = CodeRepairer(dependency_path, project_path, project_testclass, fix_tries, import_dict)
                 # javac writes one class file for each top-level class in a test file, and the folder
                 # of test classes comes before target/classes when a test runs. In a shared folder, a
                 # test file that declares a class named like a project class, or like a helper class
@@ -404,9 +407,15 @@ def verify_test_classes(file_structure, task_setting, dataset_info):
 
         tasks = [ts_info for ts_info in project_info["focal-methods"]
                  if not case_select or ts_info["id"] in case_list]
+        local.code_repair = CodeRepairer(dependency_path, project_path, project_testclass, fix_tries, import_dict)
         # A folder that only this call uses, so that nothing else under target is touched.
+        os.makedirs(f"{project_path}/target", exist_ok=True)
         scratch = "target/" + os.path.basename(tempfile.mkdtemp(prefix="repair-classes-", dir=f"{project_path}/target"))
-        resources = copy_test_resources(project_path, scratch)
+        try:
+            resources = copy_test_resources(project_path, scratch)
+        except Exception:
+            shutil.rmtree(f"{project_path}/{scratch}", ignore_errors=True)
+            raise
         try:
             if repair_workers == 1:
                 for index, ts_info in enumerate(tasks):
